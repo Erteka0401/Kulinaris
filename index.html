@@ -628,12 +628,12 @@
 
   <script>
     (() => {
-      const APP_VERSION = '2026-11-25-v32';
+      const APP_VERSION = '2026-11-25-v33';
       const VERSION_STORAGE = 'kulinaris_app_version';
       const PROFILE_KEY = 'kulinaris_persistent_memory_v1';
-      const PLAN_KEY = 'kulinaris_active_plan_v32';
+      const PLAN_KEY = 'kulinaris_active_plan_v33';
       const API_KEY_STORAGE = 'kulinaris_gemini_api_key';
-      const MODEL_CACHE_KEY = 'kulinaris_resolved_model_v32';
+      const MODEL_CACHE_KEY = 'kulinaris_resolved_model_v33';
 
       const API_HOST = 'https://generativelanguage.googleapis.com';
       const API_MODELS_PATH = '/v1beta/models';
@@ -694,6 +694,7 @@
       const $ = (id) => document.getElementById(id);
       const formatEuro = (n) => Number(n || 0).toFixed(2).replace('.', ',') + ' €';
       const parsePrice = (v) => typeof v === 'number' && !isNaN(v) ? v : (parseFloat(String(v || '').replace(/[^\d,.-]/g, '').replace(',', '.')) || 0);
+      const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
       function showToast(msg) {
         const el = $('toast');
@@ -768,45 +769,56 @@
         finally { clearTimeout(t); }
       }
 
-      async function resolveAvailableModel(apiKey) {
+      async function resolveAvailableModel(apiKey, force = false) {
         const cached = localStorage.getItem(MODEL_CACHE_KEY);
-        if (cached && /^[a-zA-Z0-9._-]+$/.test(cached) && !/(image|tts|embedding|live|aqa|vision)/i.test(cached)) {
-          return cached;
-        }
+        if (!force && cached && /^[a-zA-Z0-9._-]+$/.test(cached)) return cached;
 
-        const listUrl = API_HOST + API_MODELS_PATH + '?key=' + encodeURIComponent(apiKey);
-        const res = await fetchWithTimeout(listUrl, {}, 10000);
+        const res = await fetchWithTimeout(
+          API_HOST + API_MODELS_PATH + '?pageSize=200',
+          { headers: { 'x-goog-api-key': apiKey } },
+          15000
+        );
         const raw = await res.text();
         let data;
-        try { data = JSON.parse(raw); } catch (_) { throw new Error(`HTTP ${res.status}: ${cleanHtmlErrorText(raw)}`); }
+        try {
+          data = JSON.parse(raw);
+        } catch (_) {
+          throw new Error(`HTTP ${res.status}: ${cleanHtmlErrorText(raw)}`);
+        }
         if (!res.ok) throw new Error(data?.error?.message || `HTTP ${res.status}`);
 
         const models = (data.models || [])
-          .filter(m => m.supportedGenerationMethods?.includes('generateContent'))
-          .map(m => String(m.name || '').replace(/^models\//, '').trim())
-          .filter(n => /^[a-zA-Z0-9._-]+$/.test(n) && !/(image|tts|embedding|live|aqa|vision)/i.test(n));
+          .filter((m) => m.supportedGenerationMethods?.includes('generateContent'))
+          .map((m) => String(m.name || '').replace(/^models\//, '').trim())
+          .filter((n) => /^[a-zA-Z0-9._-]+$/.test(n) && !/(image|tts|embedding|live|aqa|vision|preview|exp|thinking|gemma|robotics|computer|8b)/i.test(n));
 
-        const picked =
-          models.find(n => n.includes('flash-lite')) ||
-          models.find(n => n.includes('flash')) ||
-          models[0] ||
-          'gemini-2.5-flash';
+        const preferred = ['gemini-2.5-flash', 'gemini-flash-latest', 'gemini-2.5-flash-lite', 'gemini-flash-lite-latest', 'gemini-2.0-flash'];
+        const picked = preferred.find((n) => models.includes(n)) || models.find((n) => /flash/.test(n)) || models[0] || 'gemini-2.5-flash';
 
         localStorage.setItem(MODEL_CACHE_KEY, picked);
         return picked;
       }
 
       function extractJsonObject(rawText) {
-        const cleaned = String(rawText || '').replace(/^```json\s*/i, '').replace(/^```\s*/i, '').replace(/\s*```$/i, '').trim();
+        const cleaned = String(rawText || '')
+          .replace(/^```json\s*/i, '')
+          .replace(/^```\s*/i, '')
+          .replace(/\s*```$/i, '')
+          .trim();
+
         const start = cleaned.indexOf('{');
         if (start === -1) throw new Error('Kein JSON in der Antwort.');
         const end = cleaned.lastIndexOf('}');
-        const candidate = (end > start ? cleaned.slice(start, end + 1) : cleaned.slice(start)).replace(/,\s*([}\]])/g, '$1');
-        try { return JSON.parse(candidate); }
-        catch (_) {
+        const candidate = (end > start ? cleaned.slice(start, end + 1) : cleaned.slice(start))
+          .replace(/,\s*([}\]])/g, '$1')
+          .replace(/[\u0000-\u001F]+/g, ' ');
+
+        try {
+          return JSON.parse(candidate);
+        } catch (_) {
           const lastObj = candidate.lastIndexOf('}');
           if (lastObj > start && candidate.includes('"meals"')) {
-            let rep = candidate.slice(0, lastObj + 1);
+            let rep = candidate.slice(0, lastObj + 1).replace(/,\s*([}\]])/g, '$1');
             const ob = (rep.match(/\[/g) || []).length - (rep.match(/\]/g) || []).length;
             const oc = (rep.match(/\{/g) || []).length - (rep.match(/\}/g) || []).length;
             rep += ']'.repeat(Math.max(0, ob)) + '}'.repeat(Math.max(0, oc));
@@ -816,7 +828,7 @@
         }
       }
 
-      async function callGeminiSingleShot(promptText, timeoutMs = 45000) {
+      async function callGeminiSingleShot(promptText, timeoutMs = 75000) {
         const apiKey = getApiKey();
         if (!apiKey) {
           $('input-api-key').value = '';
@@ -825,51 +837,88 @@
         }
 
         let model = await resolveAvailableModel(apiKey);
-        let currentUrl = '';
+        const opts = { json: true, thinking: true };
+        let lastErr = null;
 
-        const send = () => {
-          const cleanModel = String(model || '').replace(/^models\//, '').trim() || 'gemini-2.5-flash';
-          currentUrl = API_HOST + API_MODELS_PATH + '/' + encodeURIComponent(cleanModel) + ':generateContent?key=' + encodeURIComponent(apiKey);
-          return fetchWithTimeout(
-            currentUrl,
-            {
-              method: 'POST',
-              headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({
-                contents: [{ parts: [{ text: promptText }] }],
-                generationConfig: { temperature: 0.7, maxOutputTokens: 8192 }
-              })
-            },
-            timeoutMs
-          );
-        };
+        for (let attempt = 0; attempt < 5; attempt++) {
+          if (attempt) await sleep(1200 * attempt);
+          const gen = { temperature: 0.7, maxOutputTokens: 8192 };
+          if (opts.json) gen.responseMimeType = 'application/json';
+          if (opts.thinking && /2\.5-flash/.test(model)) gen.thinkingConfig = { thinkingBudget: 0 };
 
-        let res = await send();
-        if (res.status === 404) {
-          localStorage.removeItem(MODEL_CACHE_KEY);
-          model = await resolveAvailableModel(apiKey);
-          res = await send();
-        }
-
-        const raw = await res.text();
-        let data;
-        try {
-          data = JSON.parse(raw);
-        } catch (_) {
-          throw new Error(`HTTP ${res.status} (${currentUrl.split('?')[0]}): ${cleanHtmlErrorText(raw)}`);
-        }
-
-        if (!res.ok) {
-          const msg = data?.error?.message || `HTTP ${res.status}`;
-          if (res.status === 429 || /quota|rate limit/i.test(msg)) {
-            throw new Error(`Free-Tier Ratenlimit (${currentUrl.split('?')[0]})`);
+          const url = API_HOST + API_MODELS_PATH + '/' + encodeURIComponent(model) + ':generateContent';
+          let res, raw;
+          try {
+            res = await fetchWithTimeout(
+              url,
+              {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json', 'x-goog-api-key': apiKey },
+                body: JSON.stringify({
+                  contents: [{ role: 'user', parts: [{ text: promptText }] }],
+                  generationConfig: gen
+                })
+              },
+              timeoutMs
+            );
+            raw = await res.text();
+          } catch (e) {
+            lastErr = e;
+            continue;
           }
-          throw new Error(`HTTP ${res.status} (${currentUrl.split('?')[0]}): ${msg}`);
-        }
 
-        const parts = data?.candidates?.[0]?.content?.parts || [];
-        const text = (parts.find(p => typeof p.text === 'string' && !p.thought) || parts.find(p => typeof p.text === 'string'))?.text || '';
-        return { parsed: extractJsonObject(text), model };
+          let data;
+          try {
+            data = JSON.parse(raw);
+          } catch (_) {
+            lastErr = new Error(`HTTP ${res.status}: ${cleanHtmlErrorText(raw) || 'Keine JSON-Antwort'}`);
+            if (res.status >= 500 || res.status === 429) continue;
+            throw lastErr;
+          }
+
+          if (!res.ok) {
+            const msg = data?.error?.message || `HTTP ${res.status}`;
+            if (res.status === 404) {
+              model = await resolveAvailableModel(apiKey, true);
+              lastErr = new Error(msg);
+              continue;
+            }
+            if (res.status === 400 && opts.thinking && /thinking/i.test(msg)) {
+              opts.thinking = false;
+              continue;
+            }
+            if (res.status === 400 && opts.json && /mime|json/i.test(msg)) {
+              opts.json = false;
+              continue;
+            }
+            if (res.status === 429) {
+              lastErr = new Error('Ratenlimit erreicht – bitte kurz warten.');
+              await sleep(4000);
+              continue;
+            }
+            if (res.status >= 500) {
+              lastErr = new Error(msg);
+              continue;
+            }
+            throw new Error(`HTTP ${res.status}: ${msg}`);
+          }
+
+          const parts = data?.candidates?.[0]?.content?.parts || [];
+          const text = parts
+            .filter((p) => typeof p.text === 'string' && !p.thought)
+            .map((p) => p.text)
+            .join('');
+          if (!text) {
+            lastErr = new Error('Leere oder blockierte Antwort');
+            continue;
+          }
+          try {
+            return { parsed: extractJsonObject(text), model };
+          } catch (e) {
+            lastErr = e;
+          }
+        }
+        throw lastErr || new Error('Unbekannter Fehler');
       }
 
       function generateFoodPhotoCanvas(meal) {
@@ -913,14 +962,29 @@ Ernährung: ${p.diet} | Allergien meiden: ${p.allergies.join(',') || 'keine'} | 
 Küchen: ${p.cuisines.join(',') || 'alle'} | Max. Zeit: ${p.maxCookTime} Min. | Ziele: ${p.goals.join(',')} ${p.customGoal || ''}
 Favoriten: ${state.favorites.map(f => f.title).join(',') || 'keine'} | Blacklist: ${state.blacklist.join(',') || 'keine'}
 Lernregeln: ${state.feedbackHistory.join('; ') || 'keine'} | Bereits verplant: ${meals.map(m => m.title).join(', ') || 'nichts'}
-WICHTIG: desc max. 6 Wörter, steps max. 2 kurze Sätze!
+WICHTIG: desc max. 6 Wörter, steps max. 2 kurze Sätze, keine doppelten Anführungszeichen (") in Texten!
 Slots: ${JSON.stringify(batch)}
 Schema: {"meals":[{"id":"Montag-dinner","day":"Montag","slot":"Abendessen","isLeftover":false,"emoji":"🍝","cuisine":"Italienisch","title":"Titel","desc":"Max 6 Wörter","prepTime":25,"kcal":550,"estimatedCost":6.5,"ingredients":[{"name":"Zutat","amount":"250 g","dept":"Gemüse"}],"steps":["Schritt 1.","Schritt 2."]}]}`;
 
-            const { parsed, model } = await callGeminiSingleShot(prompt, 45000);
+            const { parsed, model } = await callGeminiSingleShot(prompt);
             usedModel = model;
             if (!Array.isArray(parsed?.meals) || !parsed.meals.length) throw new Error(`Teil ${i + 1} lieferte keine Mahlzeiten.`);
-            meals.push(...parsed.meals);
+            parsed.meals.forEach((m, k) => {
+              const s = batch[k];
+              if (s) {
+                m.id = s.id;
+                m.day = s.day;
+                m.slot = s.slot;
+              }
+              m.title = m.title || 'Unbenanntes Gericht';
+              m.desc = m.desc || '';
+              m.prepTime = Number(m.prepTime) || 25;
+              m.kcal = Number(m.kcal) || 540;
+              m.estimatedCost = parsePrice(m.estimatedCost);
+              m.ingredients = Array.isArray(m.ingredients) ? m.ingredients : [];
+              m.steps = Array.isArray(m.steps) ? m.steps : [];
+              meals.push(m);
+            });
           }
 
           state.plan = meals;
@@ -980,10 +1044,10 @@ Schema: {"meals":[{"id":"Montag-dinner","day":"Montag","slot":"Abendessen","isLe
         $('loading-overlay').classList.remove('hidden');
         try {
           const p = state.prefs;
-          const prompt = `Antworte NUR mit JSON ohne Markdown. 1 kompaktes Rezept (desc max 6 Wörter, steps max 2 Sätze) für ${meal.day} (${meal.slot}), ${p.diet}, Allergien meiden: ${p.allergies.join(',') || 'keine'}, No-Gos meiden: ${p.nogos.join(',') || 'keine'}, Lernregeln: ${state.feedbackHistory.join('; ') || 'keine'}, Wunsch: ${wish || 'Abwechslung'}, Blacklist: ${state.blacklist.join(',') || 'keine'}, nicht wiederholen: ${state.plan.map(x => x.title).join(', ')}.
+          const prompt = `Antworte NUR mit JSON ohne Markdown. 1 kompaktes Rezept (desc max 6 Wörter, steps max 2 Sätze, keine doppelten Anführungszeichen) für ${meal.day} (${meal.slot}), ${p.diet}, Allergien meiden: ${p.allergies.join(',') || 'keine'}, No-Gos meiden: ${p.nogos.join(',') || 'keine'}, Lernregeln: ${state.feedbackHistory.join('; ') || 'keine'}, Wunsch: ${wish || 'Abwechslung'}, Blacklist: ${state.blacklist.join(',') || 'keine'}, nicht wiederholen: ${state.plan.map(x => x.title).join(', ')}.
 Schema: {"emoji":"🍲","cuisine":"Mediterran","title":"Titel","desc":"Max 6 Wörter","prepTime":25,"kcal":550,"estimatedCost":6.2,"ingredients":[{"name":"Zutat","amount":"200 g","dept":"Gemüse"}],"steps":["Schritt 1.","Schritt 2."]}`;
           const { parsed } = await callGeminiSingleShot(prompt, 30000);
-          Object.assign(meal, { ...parsed, isLeftover: false });
+          Object.assign(meal, { ...parsed, id: meal.id, day: meal.day, slot: meal.slot, isLeftover: false });
           state.mealImages[meal.title] = generateFoodPhotoCanvas(meal);
           saveState();
           renderDashboardData();
