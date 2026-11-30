@@ -628,12 +628,12 @@
 
   <script>
     (() => {
-      const APP_VERSION = '2026-11-30-v34';
+      const APP_VERSION = '2026-11-30-v35';
       const VERSION_STORAGE = 'kulinaris_app_version';
       const PROFILE_KEY = 'kulinaris_persistent_memory_v1';
-      const PLAN_KEY = 'kulinaris_active_plan_v34';
+      const PLAN_KEY = 'kulinaris_active_plan_v35';
       const API_KEY_STORAGE = 'kulinaris_gemini_api_key';
-      const MODEL_CACHE_KEY = 'kulinaris_resolved_model_v34';
+      const MODEL_CACHE_KEY = 'kulinaris_resolved_model_v35';
 
       const API_HOST = 'https://generativelanguage.googleapis.com';
       const API_MODELS_PATH = '/v1beta/models';
@@ -793,8 +793,8 @@
           .map((m) => String(m.name || '').replace(/^models\//, '').trim())
           .filter((n) => /^[a-zA-Z0-9._-]+$/.test(n) && !/(image|tts|embedding|live|aqa|vision|preview|exp|gemma|robotics|computer|8b)/i.test(n));
 
-        const preferred = ['gemini-3.8-flash', 'gemini-3.5-flash-lite', 'gemini-3.6-flash', 'gemini-3.1-flash-lite'];
-        const picked = preferred.find((n) => models.includes(n)) || models.find((n) => /3\.\d-flash/.test(n)) || models[0] || 'gemini-3.8-flash';
+        const preferred = ['gemini-3.6-flash', 'gemini-3.8-flash', 'gemini-3.5-flash', 'gemini-3.5-flash-lite', 'gemini-3.1-flash-lite'];
+        const picked = preferred.find((n) => models.includes(n)) || models.find((n) => /3\.\d-flash/.test(n)) || models[0] || 'gemini-3.6-flash';
 
         localStorage.setItem(MODEL_CACHE_KEY, picked);
         return picked;
@@ -831,18 +831,19 @@
 
       function extractInteractionText(data) {
         if (typeof data?.output_text === 'string' && data.output_text) return data.output_text;
-        const outputs = Array.isArray(data?.outputs) ? data.outputs : [];
-        const textParts = outputs
-          .filter((o) => o && (o.type === 'text' || typeof o.text === 'string') && !o.thought)
-          .map((o) => o.text)
-          .filter((t) => typeof t === 'string');
-        if (textParts.length) return textParts.join('');
-
-        const parts = data?.candidates?.[0]?.content?.parts || [];
-        return parts
+        const fromSteps = (Array.isArray(data?.steps) ? data.steps : [])
+          .filter((s) => s && s.type === 'model_output')
+          .flatMap((s) => Array.isArray(s.content) ? s.content : [])
+          .filter((c) => c && c.type === 'text' && typeof c.text === 'string')
+          .map((c) => c.text);
+        if (fromSteps.length) return fromSteps.join('');
+        const fromOutputs = (Array.isArray(data?.outputs) ? data.outputs : [])
+          .filter((o) => o && typeof o.text === 'string' && o.type !== 'thought')
+          .map((o) => o.text);
+        if (fromOutputs.length) return fromOutputs.join('');
+        return (data?.candidates?.[0]?.content?.parts || [])
           .filter((p) => typeof p.text === 'string' && !p.thought)
-          .map((p) => p.text)
-          .join('');
+          .map((p) => p.text).join('');
       }
 
       async function callGeminiSingleShot(promptText, timeoutMs = 75000) {
@@ -869,7 +870,8 @@
                 body: JSON.stringify({
                   model,
                   input: promptText,
-                  store: false
+                  store: false,
+                  generation_config: { max_output_tokens: 8192, thinking_level: 'low' }
                 })
               },
               timeoutMs
@@ -1047,7 +1049,7 @@ Schema: {"meals":[{"id":"Montag-dinner","day":"Montag","slot":"Abendessen","isLe
           const p = state.prefs;
           const prompt = `Antworte NUR mit JSON ohne Markdown. 1 kompaktes Rezept (desc max 6 Wörter, steps max 2 Sätze, keine doppelten Anführungszeichen) für ${meal.day} (${meal.slot}), ${p.diet}, Allergien meiden: ${p.allergies.join(',') || 'keine'}, No-Gos meiden: ${p.nogos.join(',') || 'keine'}, Lernregeln: ${state.feedbackHistory.join('; ') || 'keine'}, Wunsch: ${wish || 'Abwechslung'}, Blacklist: ${state.blacklist.join(',') || 'keine'}, nicht wiederholen: ${state.plan.map(x => x.title).join(', ')}.
 Schema: {"emoji":"🍲","cuisine":"Mediterran","title":"Titel","desc":"Max 6 Wörter","prepTime":25,"kcal":550,"estimatedCost":6.2,"ingredients":[{"name":"Zutat","amount":"200 g","dept":"Gemüse"}],"steps":["Schritt 1.","Schritt 2."]}`;
-          const { parsed } = await callGeminiSingleShot(prompt, 30000);
+          const { parsed } = await callGeminiSingleShot(prompt, 60000);
           Object.assign(meal, { ...parsed, id: meal.id, day: meal.day, slot: meal.slot, isLeftover: false });
           state.mealImages[meal.title] = generateFoodPhotoCanvas(meal);
           saveState();
