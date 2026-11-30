@@ -621,23 +621,22 @@
   <div id="loading-overlay" class="hidden fixed inset-0 z-50 bg-cream/90 backdrop-blur-sm flex flex-col items-center justify-center p-6 text-center">
     <div class="w-14 h-14 border-4 border-sage-200 border-t-sage-600 rounded-full animate-spin mb-4"></div>
     <h3 id="loading-title" class="text-xl font-bold text-stone-900">Gemini KI erstellt deinen Wochenplan...</h3>
-    <p id="loading-subtitle" class="text-sm text-stone-600 mt-1 max-w-md">Wird in 4 kleinen Etappen generiert...</p>
+    <p id="loading-subtitle" class="text-sm text-stone-600 mt-1 max-w-md">Wird in 2 kompakten Etappen generiert...</p>
   </div>
 
   <div id="toast" class="fixed bottom-5 right-5 z-50 hidden max-w-md px-4 py-3 rounded-2xl bg-stone-900 text-white text-xs sm:text-sm font-medium shadow-xl break-words"></div>
 
   <script>
     (() => {
-      const APP_VERSION = '2026-11-30-v36';
+      const APP_VERSION = '2026-11-30-v37';
       const VERSION_STORAGE = 'kulinaris_app_version';
       const PROFILE_KEY = 'kulinaris_persistent_memory_v1';
-      const PLAN_KEY = 'kulinaris_active_plan_v36';
+      const PLAN_KEY = 'kulinaris_active_plan_v37';
       const API_KEY_STORAGE = 'kulinaris_gemini_api_key';
-      const MODEL_CACHE_KEY = 'kulinaris_resolved_model_v36';
+      const MODEL_CACHE_KEY = 'kulinaris_resolved_model_v37';
 
       const API_HOST = 'https://generativelanguage.googleapis.com';
       const API_MODELS_PATH = '/v1beta/models';
-      const API_INTERACTIONS_PATH = '/v1beta/interactions';
 
       const DAYS = ['Montag', 'Dienstag', 'Mittwoch', 'Donnerstag', 'Freitag', 'Samstag', 'Sonntag'];
       const SUPERMARKETS = ['Rewe', 'Edeka', 'Lidl', 'Aldi', 'dm / Bio-Markt', 'Wochenmarkt', 'Penny'];
@@ -762,7 +761,7 @@
         $('apikey-banner').classList.toggle('hidden', ok);
       }
 
-      async function fetchWithTimeout(url, options = {}, ms = 25000) {
+      async function fetchWithTimeout(url, options = {}, ms = 45000) {
         const ctrl = new AbortController();
         const t = setTimeout(() => ctrl.abort(), ms);
         try { return await fetch(url, { ...options, signal: ctrl.signal }); }
@@ -793,8 +792,8 @@
           .map((m) => String(m.name || '').replace(/^models\//, '').trim())
           .filter((n) => /^[a-zA-Z0-9._-]+$/.test(n) && !/(image|tts|embedding|live|aqa|vision|preview|exp|gemma|robotics|computer|8b)/i.test(n));
 
-        const preferred = ['gemini-3.6-flash', 'gemini-3.8-flash', 'gemini-3.5-flash', 'gemini-3.5-flash-lite', 'gemini-3.1-flash-lite'];
-        const picked = preferred.find((n) => models.includes(n)) || models.find((n) => /3\.\d-flash/.test(n)) || models[0] || 'gemini-3.6-flash';
+        const preferred = ['gemini-3.6-flash', 'gemini-3.5-flash', 'gemini-3.1-flash-lite', 'gemini-flash-latest', 'gemini-flash-lite-latest', 'gemini-2.0-flash'];
+        const picked = preferred.find((n) => models.includes(n)) || models.find((n) => /flash/.test(n)) || models[0] || 'gemini-3.6-flash';
 
         localStorage.setItem(MODEL_CACHE_KEY, picked);
         return picked;
@@ -829,24 +828,7 @@
         }
       }
 
-      function extractInteractionText(data) {
-        if (typeof data?.output_text === 'string' && data.output_text) return data.output_text;
-        const fromSteps = (Array.isArray(data?.steps) ? data.steps : [])
-          .filter((s) => s && s.type === 'model_output')
-          .flatMap((s) => Array.isArray(s.content) ? s.content : [])
-          .filter((c) => c && c.type === 'text' && typeof c.text === 'string')
-          .map((c) => c.text);
-        if (fromSteps.length) return fromSteps.join('');
-        const fromOutputs = (Array.isArray(data?.outputs) ? data.outputs : [])
-          .filter((o) => o && typeof o.text === 'string' && o.type !== 'thought')
-          .map((o) => o.text);
-        if (fromOutputs.length) return fromOutputs.join('');
-        return (data?.candidates?.[0]?.content?.parts || [])
-          .filter((p) => typeof p.text === 'string' && !p.thought)
-          .map((p) => p.text).join('');
-      }
-
-      async function callGeminiSingleShot(promptText, timeoutMs = 25000) {
+      async function callGeminiSingleShot(promptText, timeoutMs = 45000) {
         const apiKey = getApiKey();
         if (!apiKey) {
           $('input-api-key').value = '';
@@ -855,11 +837,16 @@
         }
 
         let model = await resolveAvailableModel(apiKey);
+        const opts = { json: true, thinking: true };
         let lastErr = null;
 
-        for (let attempt = 0; attempt < 2; attempt++) {
+        for (let attempt = 0; attempt < 3; attempt++) {
           if (attempt) await sleep(1200 * attempt);
-          const url = API_HOST + API_INTERACTIONS_PATH;
+          const gen = { temperature: 0.7, maxOutputTokens: 8192 };
+          if (opts.json) gen.responseMimeType = 'application/json';
+          if (opts.thinking && /2\.5-flash/.test(model)) gen.thinkingConfig = { thinkingBudget: 0 };
+
+          const url = API_HOST + API_MODELS_PATH + '/' + encodeURIComponent(model) + ':generateContent';
           let res, raw;
           try {
             res = await fetchWithTimeout(
@@ -868,10 +855,8 @@
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json', 'x-goog-api-key': apiKey },
                 body: JSON.stringify({
-                  model,
-                  input: promptText,
-                  store: false,
-                  generation_config: { max_output_tokens: 8192, thinking_level: 'minimal' }
+                  contents: [{ role: 'user', parts: [{ text: promptText }] }],
+                  generationConfig: gen
                 })
               },
               timeoutMs
@@ -898,9 +883,17 @@
               lastErr = new Error(msg);
               continue;
             }
+            if (res.status === 400 && opts.thinking && /thinking/i.test(msg)) {
+              opts.thinking = false;
+              continue;
+            }
+            if (res.status === 400 && opts.json && /mime|json/i.test(msg)) {
+              opts.json = false;
+              continue;
+            }
             if (res.status === 429) {
               lastErr = new Error('Ratenlimit erreicht – bitte kurz warten.');
-              await sleep(2500);
+              await sleep(3000);
               continue;
             }
             if (res.status >= 500) {
@@ -910,7 +903,11 @@
             throw new Error(`HTTP ${res.status}: ${msg}`);
           }
 
-          const text = extractInteractionText(data);
+          const parts = data?.candidates?.[0]?.content?.parts || [];
+          const text = parts
+            .filter((p) => typeof p.text === 'string' && !p.thought)
+            .map((p) => p.text)
+            .join('');
           if (!text) {
             lastErr = new Error('Leere oder blockierte Antwort');
             continue;
@@ -944,7 +941,7 @@
         });
         if (!activeSlots.length) return showToast('Bitte mindestens einen Slot in der Wochen-Matrix aktivieren.');
 
-        const chunkSize = Math.max(1, Math.ceil(activeSlots.length / 4));
+        const chunkSize = Math.max(1, Math.ceil(activeSlots.length / 2));
         const batches = [];
         for (let idx = 0; idx < activeSlots.length; idx += chunkSize) {
           batches.push(activeSlots.slice(idx, idx + chunkSize));
@@ -969,7 +966,7 @@ WICHTIG: desc max. 6 Wörter, steps max. 2 kurze Sätze, keine doppelten Anführ
 Slots: ${JSON.stringify(batch)}
 Schema: {"meals":[{"id":"Montag-dinner","day":"Montag","slot":"Abendessen","isLeftover":false,"emoji":"🍝","cuisine":"Italienisch","title":"Titel","desc":"Max 6 Wörter","prepTime":25,"kcal":550,"estimatedCost":6.5,"ingredients":[{"name":"Zutat","amount":"250 g","dept":"Gemüse"}],"steps":["Schritt 1.","Schritt 2."]}]}`;
 
-            const { parsed, model } = await callGeminiSingleShot(prompt);
+            const { parsed, model } = await callGeminiSingleShot(prompt, 45000);
             usedModel = model;
             if (!Array.isArray(parsed?.meals) || !parsed.meals.length) throw new Error(`Teil ${i + 1} lieferte keine Mahlzeiten.`);
             parsed.meals.forEach((m, k) => {
@@ -1049,7 +1046,7 @@ Schema: {"meals":[{"id":"Montag-dinner","day":"Montag","slot":"Abendessen","isLe
           const p = state.prefs;
           const prompt = `Antworte NUR mit JSON ohne Markdown. 1 kompaktes Rezept (desc max 6 Wörter, steps max 2 Sätze, keine doppelten Anführungszeichen) für ${meal.day} (${meal.slot}), ${p.diet}, Allergien meiden: ${p.allergies.join(',') || 'keine'}, No-Gos meiden: ${p.nogos.join(',') || 'keine'}, Lernregeln: ${state.feedbackHistory.join('; ') || 'keine'}, Wunsch: ${wish || 'Abwechslung'}, Blacklist: ${state.blacklist.join(',') || 'keine'}, nicht wiederholen: ${state.plan.map(x => x.title).join(', ')}.
 Schema: {"emoji":"🍲","cuisine":"Mediterran","title":"Titel","desc":"Max 6 Wörter","prepTime":25,"kcal":550,"estimatedCost":6.2,"ingredients":[{"name":"Zutat","amount":"200 g","dept":"Gemüse"}],"steps":["Schritt 1.","Schritt 2."]}`;
-          const { parsed } = await callGeminiSingleShot(prompt, 60000);
+          const { parsed } = await callGeminiSingleShot(prompt, 45000);
           Object.assign(meal, { ...parsed, id: meal.id, day: meal.day, slot: meal.slot, isLeftover: false });
           state.mealImages[meal.title] = generateFoodPhotoCanvas(meal);
           saveState();
@@ -1458,7 +1455,7 @@ Schema: {"emoji":"🍲","cuisine":"Mediterran","title":"Titel","desc":"Max 6 Wö
           const val = $('input-api-key').value.trim(), st = $('apikey-test-status');
           if (!val) return showToast('Bitte API-Key eingeben.');
           setApiKey(val); st.className = 'text-xs font-medium p-3 rounded-xl bg-stone-100'; st.textContent = 'Prüfe Key (0 Tokens)...'; st.classList.remove('hidden');
-          try { const m = await resolveAvailableModel(val); st.className = 'text-xs font-semibold p-3 rounded-xl bg-emerald-50 text-emerald-700'; st.textContent = `✓ Key gültig (${m}) – 0 Tokens!`; }
+          try { const m = await resolveAvailableModel(val, true); st.className = 'text-xs font-semibold p-3 rounded-xl bg-emerald-50 text-emerald-700'; st.textContent = `✓ Key gültig (${m}) – 0 Tokens!`; }
           catch (e) { st.className = 'text-xs font-medium p-3 rounded-xl bg-red-50 text-red-700'; st.textContent = `Fehler: ${e.message}`; }
         };
 
